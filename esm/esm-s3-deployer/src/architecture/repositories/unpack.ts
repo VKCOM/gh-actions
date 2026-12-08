@@ -1,5 +1,4 @@
-import * as stream from 'node:stream/promises';
-import * as tar from 'tar';
+import { extract } from 'tar';
 import type { Context } from '../entities/context.ts';
 import type { UnpackRepository } from '../entities/repositories.ts';
 
@@ -15,14 +14,12 @@ export class Unpack implements UnpackRepository {
       throw new Error(`Failed to fetch: body is null`);
     }
 
-    await stream.pipeline(
-      response.body,
-      tar.x({
-        cwd: destinationPath,
-        strict: true,
-        strip: 1,
-      }),
-      { signal: ctx.signal },
-    );
+    await extract({
+      input: response.body,
+      cwd: destinationPath,
+      strict: true,
+      strip: 1,
+    });
+    ctx.signal.throwIfAborted();
   }
 }
