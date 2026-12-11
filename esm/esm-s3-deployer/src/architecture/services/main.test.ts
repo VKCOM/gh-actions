@@ -1143,19 +1143,20 @@ test('publishes configured tokens with a missing main as a static-only package',
   const cron = JSON.parse(
     await fs.readFile(new URL('../../../../cron/esm-s3-deployer.json', import.meta.url), 'utf8'),
   );
+  const packages = {
+    '@vkontakte/vkui-tokens': {
+      packageJson: { main: './utils/descriptions.cjs' },
+      files: {
+        'utils/descriptions.js': 'module.exports = {};',
+        'themes/default.css': ':root {}',
+      },
+    },
+    '@vkontakte/icons': { files: { 'index.js': 'export const Icon = 42;' } },
+  };
   const { repositories, uploads } = await fixture(
     ctx,
-    {
-      '@vkontakte/vkui-tokens': {
-        packageJson: { main: './utils/descriptions.cjs' },
-        files: {
-          'utils/descriptions.js': 'module.exports = {};',
-          'themes/default.css': ':root {}',
-        },
-      },
-      '@vkontakte/icons': { files: { 'index.js': 'export const Icon = 42;' } },
-    },
-    Object.keys(cron.packages),
+    packages,
+    Object.keys(packages),
     cron.browserEntries,
   );
   await new MainService(repositories).run(ctx);

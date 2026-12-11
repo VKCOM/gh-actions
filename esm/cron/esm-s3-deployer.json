@@ -1,7 +1,12 @@
 {
   "packages": {
-    "@vkontakte/vkui-tokens": "^4.100.1",
-    "@vkontakte/icons": "^3.80.0"
+    "@vkontakte/vkui-tokens": "^4.104.0",
+    "@vkontakte/icons": "^3.84.0",
+    "@vkontakte/vkui": "^8.5.3",
+    "@vkontakte/vk-bridge": "^3.1.0",
+    "@vkontakte/vk-bridge-react": "^2.0.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "browserEntries": {
     "@vkontakte/vkui-tokens": []
