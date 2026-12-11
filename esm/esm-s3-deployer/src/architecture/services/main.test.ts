@@ -773,6 +773,57 @@ test('removes obsolete major alias files without copying adjacent version prefix
   assert.ok(copied.every((key) => key.startsWith('app@1.0.0/')));
 });
 
+test('bounds alias copy concurrency and waits for outstanding copies before cleanup', async (t) => {
+  for (const fails of [false, true]) {
+    await t.test(fails ? 'failed copy' : 'successful copies', async (t) => {
+      const ctx = { signal: t.signal };
+      const { repositories } = await fixture(
+        ctx,
+        { app: { files: { 'index.js': 'export const value = 42;' } } },
+        ['app'],
+      );
+      const source = Array.from({ length: 17 }, (_, i) => `app@1.0.0/file-${i}.js`);
+      const stale = 'app@1/stale.js';
+      const error = new Error('copy failed');
+      const started: string[] = [];
+      const deleted: string[] = [];
+      let active = 0;
+      let peak = 0;
+
+      const run = new MainService({
+        ...repositories,
+        s3: {
+          ...repositories.s3,
+          async list(_ctx, prefix) {
+            if (prefix === 'app@1.0.0/') return source;
+            if (prefix === 'app@1/') return [stale];
+            return [];
+          },
+          async copy(_ctx, from) {
+            started.push(from);
+            peak = Math.max(peak, ++active);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            active--;
+            if (fails && from === source[0]) throw error;
+          },
+          async delete(_ctx, ...keys) {
+            assert.equal(active, 0);
+            deleted.push(...keys);
+          },
+        },
+      }).run(ctx);
+
+      if (fails) await assert.rejects(run, error);
+      else await run;
+
+      assert.equal(active, 0);
+      assert.equal(peak, 8);
+      assert.deepEqual(started, fails ? source.slice(0, 8) : source);
+      assert.deepEqual(deleted, fails ? [] : [stale]);
+    });
+  }
+});
+
 test('refreshes stable entries after a transitive dependency update and retains the old snapshot', async (t) => {
   const ctx = { signal: t.signal };
   type ObjectData = { key: string; body: string; options: S3Options | undefined };
