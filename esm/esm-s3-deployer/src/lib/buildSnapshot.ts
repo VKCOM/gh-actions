@@ -11,6 +11,7 @@ export type BuildSnapshot = {
 export async function buildSnapshot(
   files: ReadonlyMap<string, Buffer>,
   unavailable: ReadonlySet<string> = new Set(),
+  unavailablePackages: ReadonlySet<string> = new Set(),
 ): Promise<BuildSnapshot> {
   await init();
 
@@ -27,6 +28,13 @@ export async function buildSnapshot(
       .join('/');
   }
 
+  function isUnavailable(key: string) {
+    return (
+      unavailable.has(key) ||
+      (unavailablePackages.size > 0 && unavailablePackages.has(directory(key)))
+    );
+  }
+
   function importFile(key: string, specifier: string) {
     if (!specifier.startsWith('/') && !specifier.startsWith('.')) return;
 
@@ -37,7 +45,7 @@ export async function buildSnapshot(
       ? pathname.slice(1)
       : path.join(path.dirname(key), pathname);
 
-    if (!files.has(target) && !unavailable.has(target)) {
+    if (!files.has(target) && !isUnavailable(target)) {
       throw new Error(`Missing snapshot module ${specifier} imported by ${key}`);
     }
 
@@ -57,12 +65,12 @@ export async function buildSnapshot(
     }
   }
 
-  if (unavailable.size) {
+  if (unavailable.size || unavailablePackages.size) {
     // Propagate missing entries along actual imports before grouping files for runtime URLs.
     for (const group of dependencyGroups(graph)) {
       const missing = group
         .flatMap((key) => [key, ...(graph.get(key) ?? [])])
-        .find((key) => unavailable.has(key) || skipped.has(key));
+        .find((key) => isUnavailable(key) || skipped.has(key));
       if (!missing) continue;
       for (const key of group) {
         if (!graph.delete(key)) continue;

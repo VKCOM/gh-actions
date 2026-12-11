@@ -403,32 +403,66 @@ test('publishes independent packages when build failures are reported as warning
         files: { 'index.js': 'export {value} from "consumer";' },
       },
       consumer: {
-        dependencies: { broken: '1.0.0' },
-        files: { 'index.js': 'export {value} from "broken";' },
+        dependencies: { '@scope/broken': '1.0.0' },
+        packageJson: { exports: { '.': './index.js', './good': './good.js' } },
+        files: {
+          'index.js': 'export {value} from "@scope/broken";',
+          'good.js': 'export const value = 3;',
+        },
       },
       working: { files: { 'index.js': 'export const value = 1;' } },
-      broken: { files: { 'index.js': 'export {value} from "missing-dependency";' } },
+      '@scope/broken': { files: { 'index.js': 'export {value} from "missing-dependency";' } },
       later: { files: { 'index.js': 'export const value = 2;' } },
     },
-    ['app', 'working', 'broken', 'later'],
+    ['app', 'working', '@scope/broken', 'later'],
   );
 
   const service = new MainService(repositories);
   await assert.rejects(service.run(ctx), /missing-dependency/);
-  assert.deepEqual(uploads, []);
+  assert.equal(uploads.length, 0);
 
   const warnings = t.mock.fn<(packages: readonly string[], error: unknown) => void>();
   await service.run(ctx, warnings);
 
   assert.deepEqual(
     warnings.mock.calls.map(({ arguments: [packages] }) => packages),
-    [['broken@1.0.0'], ['consumer@1.0.0'], ['app@1.0.0']],
+    [['@scope/broken@1.0.0'], ['consumer@1.0.0/index.js'], ['app@1.0.0/index.js']],
   );
   assert.match(String(warnings.mock.calls[0]?.arguments[1]), /missing-dependency/);
-  assert.ok(uploads.every(({ key }) => !/^(app|consumer|broken)@/.test(key)));
+  assert.ok(uploads.every(({ key }) => !key.startsWith('@scope/broken@')));
+  assert.ok(!uploads.some(({ key }) => /^(app|consumer)@1\.0\.0\/index\.js$/.test(key)));
   const load = browserLoader(uploads);
   assert.equal(Reflect.get(await load('/working@1.0.0/index.js'), 'value'), 1);
   assert.equal(Reflect.get(await load('/later@1.0.0/index.js'), 'value'), 2);
+  assert.equal(Reflect.get(await load('/consumer@1.0.0/good.js'), 'value'), 3);
+});
+
+test('publishes healthy entries when another entry fails during source parsing', async (t) => {
+  const ctx = { signal: t.signal };
+  const { repositories, uploads } = await fixture(
+    ctx,
+    {
+      library: {
+        packageJson: { exports: { '.': './index.js', './good': './good.js' } },
+        files: {
+          'index.js': 'export const value = `',
+          'good.js': 'export const value = 2;',
+        },
+      },
+    },
+    ['library'],
+  );
+  const warnings = t.mock.fn<(targets: readonly string[], error: unknown) => void>();
+  await new MainService(repositories).run(ctx, warnings);
+
+  assert.deepEqual(
+    warnings.mock.calls.map(({ arguments: [targets] }) => targets),
+    [['library@1.0.0/index.js']],
+  );
+  assert.match(String(warnings.mock.calls[0]?.arguments[1]), /Parse error/);
+  assert.ok(!uploads.some(({ key }) => key === 'library@1.0.0/index.js'));
+  const load = browserLoader(uploads);
+  assert.equal(Reflect.get(await load('/library@1.0.0/good.js'), 'value'), 2);
 });
 
 test('skips every member of a failed shared build', async (t) => {

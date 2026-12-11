@@ -342,9 +342,8 @@ export class MainService extends Service {
     for (const [consumer, dependency] of requireEdges) buildGraph.get(dependency)?.add(consumer);
 
     for (const group of dependencyGroups(buildGraph)) {
-      const failedDependency =
-        group.find((pkg) => skipped.has(pkg)) ??
-        group.flatMap((pkg) => [...(buildGraph.get(pkg) ?? [])]).find((pkg) => skipped.has(pkg));
+      // External imports into skipped packages are handled per output in the snapshot.
+      const failedDependency = group.find((pkg) => skipped.has(pkg));
 
       if (failedDependency) {
         const affected = group.filter((pkg) => !skipped.has(pkg));
@@ -375,6 +374,7 @@ export class MainService extends Service {
   async #publishPackages(
     ctx: Context,
     graph: ReadonlyMap<PreparedPackage, ReadonlySet<PreparedPackage>>,
+    skippedPackages: ReadonlySet<string>,
     onBuildWarning?: BuildWarning,
   ) {
     const files = new Map<string, Buffer>();
@@ -396,7 +396,7 @@ export class MainService extends Service {
     }
 
     const snapshot = await measure(ctx, 'snapshot.build', () =>
-      buildSnapshot(files, skippedEntries),
+      buildSnapshot(files, skippedEntries, skippedPackages),
     );
     for (const [key, dependency] of snapshot.skipped) {
       skippedEntries.add(key);
@@ -493,7 +493,13 @@ export class MainService extends Service {
     );
 
     const publishable = new Map([...graph].filter(([prepared]) => !skipped.has(prepared)));
-    const skippedEntries = await this.#publishPackages(ctx, publishable, onBuildWarning);
+    const skippedPackages = new Set([...skipped].map(({ version }) => packageKey(version)));
+    const skippedEntries = await this.#publishPackages(
+      ctx,
+      publishable,
+      skippedPackages,
+      onBuildWarning,
+    );
 
     const aliases = new Map<string, PackageVersion>();
 

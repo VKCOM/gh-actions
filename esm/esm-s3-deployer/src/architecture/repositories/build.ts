@@ -99,7 +99,15 @@ async function prepareEntries(
         }
 
         const specifier = JSON.stringify(resolved === false ? request : resolved);
-        const parsed = resolved === false ? undefined : parse(await fs.readFile(resolved, 'utf8'));
+        let parsed: ReturnType<typeof parse> | undefined;
+        if (resolved !== false) {
+          try {
+            parsed = parse(await fs.readFile(resolved, 'utf8'));
+          } catch (error) {
+            reportFailure(source, file, error);
+            continue;
+          }
+        }
         const isModule =
           (parsed?.[3] ?? false) ||
           (resolved !== false &&
