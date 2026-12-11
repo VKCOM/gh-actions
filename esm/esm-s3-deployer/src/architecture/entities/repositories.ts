@@ -37,6 +37,11 @@ export interface S3Repository {
   list(ctx: Context, prefix: string): Promise<string[]>;
 }
 
+export interface PublicationManifestRepository {
+  readPublicationManifest(ctx: Context): Promise<string | undefined>;
+  writePublicationManifest(ctx: Context, body: string): Promise<void>;
+}
+
 export interface PackageRepository {
   packageJson(ctx: Context, packagePath: string): Promise<PackageJson>;
   fileList(ctx: Context, packagePath: string): Promise<string[]>;
@@ -88,6 +93,7 @@ export type Repositories = Readonly<{
   fs: FSRepository;
   unpack: UnpackRepository;
   s3: S3Repository;
+  publicationManifest?: PublicationManifestRepository;
   package: PackageRepository;
   build: BuildRepository;
   mime: MimeRepository;
