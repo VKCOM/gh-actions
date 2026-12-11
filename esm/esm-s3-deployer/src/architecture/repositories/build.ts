@@ -43,6 +43,7 @@ function contains(directory: string, file: string): boolean {
 async function prepareEntries(
   compiler: Compiler,
   sources: ReadonlyArray<BuildSource>,
+  reportFailure: (source: BuildSource, file: string, error: unknown) => void,
 ): Promise<Record<string, string>> {
   await init();
 
@@ -56,6 +57,8 @@ async function prepareEntries(
         const [request, ...aliases] = requests;
 
         if (!request) continue;
+
+        const file = `${commonjs ? requireDirectory : ''}${filename}`;
 
         const resolver = compiler.resolverFactory.get('normal', {
           dependencyType: commonjs ? 'commonjs' : 'esm',
@@ -76,7 +79,7 @@ async function prepareEntries(
         ).catch((error: unknown) => {
           if (commonjs && source.options.requireSubpaths === undefined) return undefined;
 
-          throw error;
+          reportFailure(source, file, error);
         });
 
         // An exports map may expose an entry for only one dependency type.
@@ -90,7 +93,6 @@ async function prepareEntries(
           }
         }
 
-        const file = `${commonjs ? requireDirectory : ''}${filename}`;
         const outputFilename = `${source.prefix}${file}`;
         if (Object.hasOwn(entry, outputFilename)) {
           throw new Error(`Conflicting browser entries for ${filename}`);
@@ -165,12 +167,15 @@ async function prepareEntries(
   return entry;
 }
 
+class CompilationError extends Error {}
+
 function runCompiler(compiler: Compiler): Promise<Compilation> {
   return new Promise((resolve, reject) => {
     compiler.run((error, stats) => {
       if (error) return reject(error);
-      if (!stats || stats.hasErrors()) {
-        return reject(new Error(stats?.toString({ all: false, errors: true }) ?? 'No build stats'));
+      if (!stats) return reject(new Error('No build stats'));
+      if (stats.hasErrors()) {
+        return reject(new CompilationError(stats.toString({ all: false, errors: true })));
       }
       resolve(stats.compilation);
     });
@@ -430,6 +435,74 @@ export class Build implements BuildRepository {
       devtool: false,
     });
 
+    async function compile(entries: Record<string, string>) {
+      ctx.signal.throwIfAborted();
+      entry = entries;
+      imports.clear();
+      return await runCompiler(compiler);
+    }
+
+    async function compileAvailableEntries(entries: Record<string, string>) {
+      try {
+        return await compile(entries);
+      } catch (error) {
+        ctx.signal.throwIfAborted();
+        if (
+          !(error instanceof CompilationError) ||
+          !sources.some(({ options }) => options.onEntryBuildError)
+        ) {
+          throw error;
+        }
+
+        const failures = new Map<string, CompilationError>();
+        async function isolate(batch: [string, string][], knownError?: CompilationError) {
+          let failure = knownError;
+          if (!failure) {
+            try {
+              await compile(Object.fromEntries(batch));
+              return;
+            } catch (error) {
+              ctx.signal.throwIfAborted();
+              if (!(error instanceof CompilationError)) throw error;
+              failure = error;
+            }
+          }
+          const [first] = batch;
+          if (batch.length === 1 && first) {
+            failures.set(first[0], failure);
+            return;
+          }
+          const middle = Math.floor(batch.length / 2);
+          await isolate(batch.slice(0, middle));
+          await isolate(batch.slice(middle));
+        }
+
+        await isolate(Object.entries(entries), error);
+        const remaining = Object.entries(entries).filter(([filename]) => !failures.has(filename));
+        if (!failures.size || !remaining.length) throw error;
+
+        // Keep successful entries in one compilation so they share a module cache.
+        const compilation = await compile(Object.fromEntries(remaining));
+        for (const source of sources) {
+          for (const file of source.emittedFiles) {
+            const failure = failures.get(`${source.prefix}${file}`);
+            if (!failure) continue;
+            source.emittedFiles.delete(file);
+            source.options.onEntryBuildError?.(file, failure);
+          }
+        }
+        return compilation;
+      }
+    }
+
+    const resolutionFailures: unknown[] = [];
+    const reportResolutionFailure = (source: BuildSource, file: string, error: unknown) => {
+      ctx.signal.throwIfAborted();
+      if (!source.options.onEntryBuildError) throw error;
+      resolutionFailures.push(error);
+      source.options.onEntryBuildError(file, error);
+    };
+
     try {
       for (const source of sources) {
         const { options: pkg } = source;
@@ -452,6 +525,7 @@ export class Build implements BuildRepository {
           pkg.subpaths ?? [],
           resolveEntry,
           pkg.includeAllEntries ?? true,
+          (error) => reportResolutionFailure(source, entryFilename(''), error),
         );
         source.requireEntries =
           pkg.requireSubpaths === undefined
@@ -465,15 +539,12 @@ export class Build implements BuildRepository {
               );
       }
 
-      if (
-        sources.every(
-          ({ entries, requireEntries }) => entries.size === 0 && requireEntries.size === 0,
-        )
-      )
+      const entries = await prepareEntries(compiler, sources, reportResolutionFailure);
+      if (!Object.keys(entries).length) {
+        if (resolutionFailures.length) throw resolutionFailures[0];
         return [];
-
-      entry = await prepareEntries(compiler, sources);
-      const compilation = await runCompiler(compiler);
+      }
+      const compilation = await compileAvailableEntries(entries);
       // Runtime URL arguments cannot be enumerated by the bundler. Preserve
       // archive assets at their source-relative paths alongside the URL bases.
       for (const source of sources) {

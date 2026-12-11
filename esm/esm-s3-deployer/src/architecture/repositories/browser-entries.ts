@@ -84,6 +84,7 @@ export async function publicEntries(
   requested: ReadonlyArray<string>,
   resolveEntry: (request: string) => Promise<string | false>,
   includeAllEntries = true,
+  onLegacyEntryError?: (error: unknown) => void,
 ): Promise<Map<string, Set<string>>> {
   if (!pkg.name) throw new Error('Cannot build a package without a name');
 
@@ -101,9 +102,16 @@ export async function publicEntries(
     const resolved = await resolveEntry(pkg.name).catch(async (error: unknown) => {
       // Missing implicit index.js is valid for static-only packages. Explicit
       // entry declarations and existing entry files must still report errors.
-      if (pkg.main || pkg.module || typeof Reflect.get(pkg, 'browser') === 'string') throw error;
-      const files = await packageFiles(packagePath);
-      if (files.some((file) => /^\.\/index\.(?:[cm]?js|json|node)$/.test(file))) throw error;
+      const explicit = pkg.main || pkg.module || typeof Reflect.get(pkg, 'browser') === 'string';
+      if (
+        explicit ||
+        (await packageFiles(packagePath)).some((file) =>
+          /^\.\/index\.(?:[cm]?js|json|node)$/.test(file),
+        )
+      ) {
+        if (!onLegacyEntryError) throw error;
+        onLegacyEntryError(error);
+      }
       return undefined;
     });
     if (resolved === false || (resolved && /\.[cm]?jsx?$/.test(resolved))) add('');

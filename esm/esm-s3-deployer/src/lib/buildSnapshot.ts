@@ -5,15 +5,20 @@ import { dependencyGroups } from './dependencyGroups.ts';
 
 export type BuildSnapshot = {
   files: ReadonlyMap<string, { immutableKey: string; immutable: Buffer; entry: Buffer }>;
+  skipped: ReadonlyMap<string, string>;
 };
 
-export async function buildSnapshot(files: ReadonlyMap<string, Buffer>): Promise<BuildSnapshot> {
+export async function buildSnapshot(
+  files: ReadonlyMap<string, Buffer>,
+  unavailable: ReadonlySet<string> = new Set(),
+): Promise<BuildSnapshot> {
   await init();
 
   const sorted = [...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const graph = new Map(sorted.map(([key]) => [key, new Set<string>()]));
   const modules = new Map<string, ReturnType<typeof parse>>();
   const directories = new Map<string, string[]>();
+  const skipped = new Map<string, string>();
 
   function directory(key: string) {
     return key
@@ -32,7 +37,7 @@ export async function buildSnapshot(files: ReadonlyMap<string, Buffer>): Promise
       ? pathname.slice(1)
       : path.join(path.dirname(key), pathname);
 
-    if (!files.has(target)) {
+    if (!files.has(target) && !unavailable.has(target)) {
       throw new Error(`Missing snapshot module ${specifier} imported by ${key}`);
     }
 
@@ -40,11 +45,6 @@ export async function buildSnapshot(files: ReadonlyMap<string, Buffer>): Promise
   }
 
   for (const [key, contents] of sorted) {
-    const root = directory(key);
-    const members = directories.get(root) ?? [];
-    members.push(key);
-    directories.set(root, members);
-
     if (!/\.m?js$/.test(key)) continue;
 
     const parsed = parse(contents.toString('utf8'));
@@ -55,6 +55,28 @@ export async function buildSnapshot(files: ReadonlyMap<string, Buffer>): Promise
       const dependency = imported.specifier && importFile(key, imported.specifier);
       if (dependency) graph.get(key)?.add(dependency.target);
     }
+  }
+
+  if (unavailable.size) {
+    // Propagate missing entries along actual imports before grouping files for runtime URLs.
+    for (const group of dependencyGroups(graph)) {
+      const missing = group
+        .flatMap((key) => [key, ...(graph.get(key) ?? [])])
+        .find((key) => unavailable.has(key) || skipped.has(key));
+      if (!missing) continue;
+      for (const key of group) {
+        if (!graph.delete(key)) continue;
+        skipped.set(key, missing);
+        modules.delete(key);
+      }
+    }
+  }
+
+  for (const key of graph.keys()) {
+    const root = directory(key);
+    const members = directories.get(root) ?? [];
+    members.push(key);
+    directories.set(root, members);
   }
 
   for (const [key, [imports]] of modules) {
@@ -103,39 +125,41 @@ export async function buildSnapshot(files: ReadonlyMap<string, Buffer>): Promise
   }
 
   const snapshot: BuildSnapshot['files'] = new Map(
-    sorted.map(([key, contents]) => {
-      const immutableKey = immutableKeys.get(key);
-      if (!immutableKey) throw new Error(`Unhashed snapshot file ${key}`);
+    sorted
+      .filter(([key]) => !skipped.has(key))
+      .map(([key, contents]) => {
+        const immutableKey = immutableKeys.get(key);
+        if (!immutableKey) throw new Error(`Unhashed snapshot file ${key}`);
 
-      const parsed = modules.get(key);
-      if (!parsed) return [key, { immutableKey, immutable: contents, entry: contents }];
+        const parsed = modules.get(key);
+        if (!parsed) return [key, { immutableKey, immutable: contents, entry: contents }];
 
-      let code = contents.toString('utf8');
-      const [imports, exports] = parsed;
+        let code = contents.toString('utf8');
+        const [imports, exports] = parsed;
 
-      // Work backwards so replacing one specifier leaves earlier lexer offsets valid.
-      for (const imported of [...imports].reverse()) {
-        if (imported.type === 'dynamic' && imported.glob) continue;
-        const dependency = imported.specifier && importFile(key, imported.specifier);
-        if (!dependency) continue;
+        // Work backwards so replacing one specifier leaves earlier lexer offsets valid.
+        for (const imported of [...imports].reverse()) {
+          if (imported.type === 'dynamic' && imported.glob) continue;
+          const dependency = imported.specifier && importFile(key, imported.specifier);
+          if (!dependency) continue;
 
-        const target = JSON.stringify(
-          `/${immutableKeys.get(dependency.target)}${dependency.suffix}`,
+          const target = JSON.stringify(
+            `/${immutableKeys.get(dependency.target)}${dependency.suffix}`,
+          );
+          const start = imported.type === 'dynamic' ? imported.start : imported.start - 1;
+          const end = imported.type === 'dynamic' ? imported.end : imported.end + 1;
+          code = code.slice(0, start) + target + code.slice(end);
+        }
+
+        const url = JSON.stringify(`/${immutableKey}`);
+        const hasDefault = exports.some(
+          (entry) => entry.type !== 'reexport-all' && entry.name === 'default',
         );
-        const start = imported.type === 'dynamic' ? imported.start : imported.start - 1;
-        const end = imported.type === 'dynamic' ? imported.end : imported.end + 1;
-        code = code.slice(0, start) + target + code.slice(end);
-      }
+        const entry = `export * from ${url};${hasDefault ? ` export { default } from ${url};` : ''}\n`;
 
-      const url = JSON.stringify(`/${immutableKey}`);
-      const hasDefault = exports.some(
-        (entry) => entry.type !== 'reexport-all' && entry.name === 'default',
-      );
-      const entry = `export * from ${url};${hasDefault ? ` export { default } from ${url};` : ''}\n`;
-
-      return [key, { immutableKey, immutable: Buffer.from(code), entry: Buffer.from(entry) }];
-    }),
+        return [key, { immutableKey, immutable: Buffer.from(code), entry: Buffer.from(entry) }];
+      }),
   );
 
-  return { files: snapshot };
+  return { files: snapshot, skipped };
 }

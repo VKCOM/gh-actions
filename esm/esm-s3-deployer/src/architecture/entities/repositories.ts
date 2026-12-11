@@ -50,6 +50,7 @@ export type BuildPackage = {
   subpaths?: ReadonlyArray<string>;
   requireSubpaths?: ReadonlyArray<string>;
   includeAllEntries?: boolean;
+  onEntryBuildError?: (filename: string, error: unknown) => void;
 };
 
 export type BuildOptions = BuildPackage & {
