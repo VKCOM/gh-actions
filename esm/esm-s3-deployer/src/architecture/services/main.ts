@@ -31,8 +31,11 @@ type PreparedPackage = {
   buildPath: string;
   subpaths: Set<string>;
   requireSubpaths: Set<string>;
+  failedEntries: Map<string, unknown>;
   browserEntries?: ReadonlyArray<string> | undefined;
 };
+
+type BuildWarning = (targets: readonly string[], error: unknown) => void;
 
 function packageKey({ name, version }: PackageVersionDependency): string {
   return `${name}@${version}`;
@@ -96,6 +99,7 @@ export class MainService extends Service {
     ctx: Context,
     prepared: PreparedPackage,
     generated: ReadonlyMap<string, unknown>,
+    skippedEntries: ReadonlySet<string>,
   ) {
     const prefix = packageKey(prepared.version);
     const listContext = await this.#s3Context(ctx);
@@ -113,7 +117,12 @@ export class MainService extends Service {
         const isJavaScript = /\.m?js$/.test(file);
 
         // JavaScript at the same key can alternate between a raw file and a generated entry.
-        if (generated.has(key) || (!isJavaScript && existingKeys?.has(key))) return [];
+        if (
+          skippedEntries.has(key) ||
+          generated.has(key) ||
+          (!isJavaScript && existingKeys?.has(key))
+        )
+          return [];
 
         const cacheControl = isJavaScript ? entryCacheControl : immutableCacheControl;
         return [{ file, key, cacheControl }];
@@ -138,12 +147,14 @@ export class MainService extends Service {
     ctx: Context,
     srcPrefix: string,
     distPrefix: string,
-    options: { CacheControl?: string } = {},
+    options: { CacheControl?: string },
+    skippedEntries: ReadonlySet<string>,
   ): Promise<string[]> {
     const objects = await this.repositories.s3.list(await this.#s3Context(ctx), srcPrefix);
     const copied: string[] = [];
 
     for (const key of objects) {
+      if (skippedEntries.has(key)) continue;
       const destKey = key.replace(srcPrefix, distPrefix);
 
       await this.repositories.s3.copy(await this.#s3Context(ctx), key, destKey, options);
@@ -153,17 +164,28 @@ export class MainService extends Service {
     return copied;
   }
 
-  async #copyToMajorTag(ctx: Context, version: PackageVersion) {
+  async #copyToMajorTag(
+    ctx: Context,
+    version: PackageVersion,
+    skippedEntries: ReadonlySet<string>,
+  ) {
     const majorTagKeyPrefix = `${version.name}@${version.majorTag}/`;
+    const sourcePrefix = `${packageKey(version)}/`;
+    const partial = [...skippedEntries].some((key) => key.startsWith(sourcePrefix));
 
     const listBefore = await this.repositories.s3.list(
       await this.#s3Context(ctx),
       majorTagKeyPrefix,
     );
 
-    const copied = await this.#copyS3Prefix(ctx, `${packageKey(version)}/`, majorTagKeyPrefix, {
-      CacheControl: entryCacheControl,
-    });
+    const copied = await this.#copyS3Prefix(
+      ctx,
+      sourcePrefix,
+      majorTagKeyPrefix,
+      { CacheControl: entryCacheControl },
+      skippedEntries,
+    );
+    if (partial) return;
 
     const diff = difference(listBefore, copied);
     if (diff.length === 0) return;
@@ -205,6 +227,7 @@ export class MainService extends Service {
       buildPath: buildDir.path,
       subpaths: new Set(),
       requireSubpaths: new Set(),
+      failedEntries: new Map(),
     };
     packages.set(key, prepared);
 
@@ -243,25 +266,52 @@ export class MainService extends Service {
     ctx: Context,
     packages: ReadonlyMap<string, PreparedPackage>,
     roots: ReadonlySet<PreparedPackage>,
+    onBuildWarning?: BuildWarning,
   ) {
     // A new legacy subpath may import more subpaths, including from a dependency
     // already built for another consumer. Finish that graph before publishing.
     const graph = new Map<PreparedPackage, Set<PreparedPackage>>();
-    const options = (prepared: PreparedPackage): BuildPackage => ({
-      packagePath: prepared.packagePath,
-      outputPath: prepared.buildPath,
-      packageJson: prepared.packageJson,
-      dependencies: prepared.version.dependencies,
-      subpaths: [...new Set([...prepared.subpaths, ...(prepared.browserEntries ?? [])])].sort(),
-      requireSubpaths: [...prepared.requireSubpaths].sort(),
-      includeAllEntries: roots.has(prepared) && prepared.browserEntries === undefined,
-    });
+    const skipped = new Set<PreparedPackage>();
+    const skip = (group: readonly PreparedPackage[], error: unknown) => {
+      ctx.signal.throwIfAborted();
+      if (!onBuildWarning) throw error;
+      onBuildWarning(
+        group.map(({ version }) => packageKey(version)),
+        error,
+      );
+      for (const prepared of group) skipped.add(prepared);
+    };
+    const options = (prepared: PreparedPackage): BuildPackage => {
+      prepared.failedEntries.clear();
+      return {
+        packagePath: prepared.packagePath,
+        outputPath: prepared.buildPath,
+        packageJson: prepared.packageJson,
+        dependencies: prepared.version.dependencies,
+        subpaths: [...new Set([...prepared.subpaths, ...(prepared.browserEntries ?? [])])].sort(),
+        requireSubpaths: [...prepared.requireSubpaths].sort(),
+        includeAllEntries: roots.has(prepared) && prepared.browserEntries === undefined,
+        ...(onBuildWarning && {
+          onEntryBuildError: (file: string, error: unknown) =>
+            prepared.failedEntries.set(file, error),
+        }),
+      };
+    };
     const requireEdges: Array<[PreparedPackage, PreparedPackage]> = [];
     const pending = new Set(roots);
 
     for (const prepared of pending) {
       pending.delete(prepared);
-      const imports = await this.repositories.build.build(ctx, options(prepared));
+      if (skipped.has(prepared)) continue;
+      if (!graph.has(prepared)) graph.set(prepared, new Set());
+
+      const imports = await this.repositories.build
+        .build(ctx, options(prepared))
+        .catch((error: unknown) => {
+          skip([prepared], error);
+        });
+      if (!imports) continue;
+
       const dependencies = new Set<PreparedPackage>();
       graph.set(prepared, dependencies);
 
@@ -292,6 +342,20 @@ export class MainService extends Service {
     for (const [consumer, dependency] of requireEdges) buildGraph.get(dependency)?.add(consumer);
 
     for (const group of dependencyGroups(buildGraph)) {
+      // External imports into skipped packages are handled per output in the snapshot.
+      const failedDependency = group.find((pkg) => skipped.has(pkg));
+
+      if (failedDependency) {
+        const affected = group.filter((pkg) => !skipped.has(pkg));
+        if (affected.length) {
+          skip(
+            affected,
+            new Error(`Build depends on skipped ${packageKey(failedDependency.version)}`),
+          );
+        }
+        continue;
+      }
+
       if (group.length < 2) continue;
 
       group.sort((a, b) => packageKey(a.version).localeCompare(packageKey(b.version)));
@@ -299,31 +363,45 @@ export class MainService extends Service {
 
       if (!first) continue;
 
-      await this.repositories.build.build(ctx, {
-        ...options(first),
-        bundledPackages: rest.map(options),
-      });
+      await this.repositories.build
+        .build(ctx, { ...options(first), bundledPackages: rest.map(options) })
+        .catch((error: unknown) => skip(group, error));
     }
 
-    return graph;
+    return { graph, skipped };
   }
 
   async #publishPackages(
     ctx: Context,
     graph: ReadonlyMap<PreparedPackage, ReadonlySet<PreparedPackage>>,
+    skippedPackages: ReadonlySet<string>,
+    onBuildWarning?: BuildWarning,
   ) {
     const files = new Map<string, Buffer>();
+    const skippedEntries = new Set<string>();
 
     for (const prepared of graph.keys()) {
+      const prefix = packageKey(prepared.version);
+      for (const [file, error] of prepared.failedEntries) {
+        const key = pathPosix.join(prefix, file);
+        skippedEntries.add(key);
+        onBuildWarning?.([key], error);
+      }
       for (const file of await this.repositories.package.fileList(ctx, prepared.buildPath)) {
         files.set(
-          pathPosix.join(packageKey(prepared.version), file),
+          pathPosix.join(prefix, file),
           await this.repositories.fs.readFile(ctx, path.join(prepared.buildPath, file)),
         );
       }
     }
 
-    const snapshot = await measure(ctx, 'snapshot.build', () => buildSnapshot(files));
+    const snapshot = await measure(ctx, 'snapshot.build', () =>
+      buildSnapshot(files, skippedEntries, skippedPackages),
+    );
+    for (const [key, dependency] of snapshot.skipped) {
+      skippedEntries.add(key);
+      onBuildWarning?.([key], new Error(`Build depends on skipped ${dependency}`));
+    }
     const snapshotFiles = [...snapshot.files.values()];
     const prefixes = new Set(
       snapshotFiles.map(({ immutableKey }) => `${immutableKey.split('/', 2).join('/')}/`),
@@ -371,7 +449,7 @@ export class MainService extends Service {
       await measure(
         ctx,
         'package.uploadFiles',
-        () => this.#uploadPackageFiles(ctx, prepared, snapshot.files),
+        () => this.#uploadPackageFiles(ctx, prepared, snapshot.files, skippedEntries),
         packageKey(prepared.version),
       );
     }
@@ -385,9 +463,10 @@ export class MainService extends Service {
         );
       }
     });
+    return skippedEntries;
   }
 
-  async run(ctx: Context) {
+  async run(ctx: Context, onBuildWarning?: BuildWarning) {
     await using resources = new AsyncDisposableStack();
     const packages = new Map<string, PreparedPackage>();
     const roots = new Set<PreparedPackage>();
@@ -409,11 +488,18 @@ export class MainService extends Service {
       }
     });
 
-    const graph = await measure(ctx, 'packages.build', () =>
-      this.#buildPackages(ctx, packages, roots),
+    const { graph, skipped } = await measure(ctx, 'packages.build', () =>
+      this.#buildPackages(ctx, packages, roots, onBuildWarning),
     );
 
-    await this.#publishPackages(ctx, graph);
+    const publishable = new Map([...graph].filter(([prepared]) => !skipped.has(prepared)));
+    const skippedPackages = new Set([...skipped].map(({ version }) => packageKey(version)));
+    const skippedEntries = await this.#publishPackages(
+      ctx,
+      publishable,
+      skippedPackages,
+      onBuildWarning,
+    );
 
     const aliases = new Map<string, PackageVersion>();
 
@@ -434,7 +520,14 @@ export class MainService extends Service {
     }
 
     for (const [alias, version] of aliases) {
-      await measure(ctx, 'alias.update', () => this.#copyToMajorTag(ctx, version), alias);
+      // Keep the existing alias when the newest version was skipped.
+      if (!publishable.has(getPreparedPackage(packages, version))) continue;
+      await measure(
+        ctx,
+        'alias.update',
+        () => this.#copyToMajorTag(ctx, version, skippedEntries),
+        alias,
+      );
     }
   }
 }
