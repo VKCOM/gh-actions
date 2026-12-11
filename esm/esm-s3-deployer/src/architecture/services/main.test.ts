@@ -889,6 +889,112 @@ test('refreshes stable entries after a transitive dependency update and retains 
   assert.deepEqual(objects, beforeRepeat);
 });
 
+test('reconciles the S3 publication manifest across deploys and interrupted writes', async (t) => {
+  const ctx = { signal: t.signal };
+  const rawKey = 'app@1.0.0/raw.js';
+  const rawAlias = 'app@1/raw.js';
+  const originalAsset = 'app@1.0.0/asset.txt';
+  const objects = new Map([[originalAsset, { body: 'legacy asset', contentType: 'text/plain' }]]);
+  const uploads: string[] = [];
+  const copies: string[] = [];
+  const writes: string[] = [];
+  let storedManifest: string | undefined;
+  let failAlias = false;
+
+  async function deploy(value: number, contentType = 'text/javascript') {
+    const { repositories } = await fixture(
+      ctx,
+      {
+        app: {
+          files: {
+            'index.js': 'export const entry = 1;',
+            'raw.js': `export const raw = ${value};`,
+            'asset.txt': 'versioned asset',
+          },
+        },
+      },
+      ['app'],
+    );
+
+    await new MainService({
+      ...repositories,
+      mime: {
+        async get(ctx, key) {
+          return key === rawKey ? contentType : repositories.mime.get(ctx, key);
+        },
+      },
+      s3: {
+        async upload(_ctx, stream, key, contentType) {
+          const chunks: Buffer[] = [];
+          for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+          objects.set(key, { body: Buffer.concat(chunks).toString(), contentType });
+          uploads.push(key);
+        },
+        async list(_ctx, prefix) {
+          return [...objects.keys()].filter((key) => key.startsWith(prefix));
+        },
+        async copy(_ctx, source, destination) {
+          if (failAlias && destination === rawAlias) throw new Error('alias copy interrupted');
+          const object = objects.get(source);
+          assert.ok(object);
+          objects.set(destination, object);
+          copies.push(destination);
+        },
+        async delete(_ctx, ...keys) {
+          for (const key of keys) objects.delete(key);
+        },
+      },
+      publicationManifest: {
+        async readPublicationManifest() {
+          return storedManifest;
+        },
+        async writePublicationManifest(_ctx, body) {
+          storedManifest = body;
+          writes.push(body);
+        },
+      },
+    }).run(ctx);
+  }
+
+  await deploy(1);
+  assert.ok(uploads.includes(rawKey));
+  assert.ok(uploads.includes('app@1.0.0/index.js'));
+  assert.ok(copies.includes(rawAlias));
+  assert.equal(objects.get('app@1/asset.txt')?.body, 'legacy asset');
+  assert.equal(writes.length, 1);
+
+  uploads.length = 0;
+  copies.length = 0;
+  writes.length = 0;
+  await deploy(1);
+  assert.deepEqual([uploads, copies, writes], [[], [], []]);
+
+  objects.delete('app@1/asset.txt');
+  objects.set('app@1/obsolete.txt', { body: '', contentType: 'text/plain' });
+  await deploy(1, 'text/javascript; charset=utf-8');
+  assert.deepEqual(uploads, [rawKey]);
+  assert.deepEqual(new Set(copies), new Set(['app@1/asset.txt', rawAlias]));
+  assert.equal(objects.get(rawAlias)?.contentType, 'text/javascript; charset=utf-8');
+  assert.equal(objects.has('app@1/obsolete.txt'), false);
+  assert.equal(writes.length, 2);
+
+  failAlias = true;
+  await assert.rejects(deploy(2), /alias copy interrupted/);
+  assert.deepEqual(JSON.parse(storedManifest ?? ''), { version: 1, inProgress: true });
+  assert.equal(objects.get(rawKey)?.body, 'export const raw = 2;');
+
+  failAlias = false;
+  await deploy(1, 'text/javascript; charset=utf-8');
+  assert.equal(objects.get(rawKey)?.body, 'export const raw = 1;');
+  assert.deepEqual(objects.get(rawKey), objects.get(rawAlias));
+
+  uploads.length = 0;
+  copies.length = 0;
+  writes.length = 0;
+  await deploy(1, 'text/javascript; charset=utf-8');
+  assert.deepEqual([uploads, copies, writes], [[], [], []]);
+});
+
 test('keeps stable entry URLs unchanged when uploading the immutable snapshot fails', async (t) => {
   const ctx = { signal: t.signal };
   const { repositories, uploads } = await fixture(

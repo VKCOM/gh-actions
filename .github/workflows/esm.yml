@@ -4,6 +4,10 @@ on:
     - cron: '0 5 * * *' # Runs at 05:00
   workflow_dispatch:
 
+concurrency:
+  group: esm-s3-deployer
+  cancel-in-progress: false
+
 jobs:
   esm-s3-deployer:
     name: Run esm-s3-deployer
