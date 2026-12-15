@@ -16,6 +16,7 @@ import { type PackageVersion, type PackageVersionDependency, RegistryService } f
 import { Service } from './service.ts';
 
 const maxConcurrentUploadFiles = 4;
+const maxConcurrentAliasCopies = 8;
 const maxDeleteFiles = 1000;
 const immutableCacheControl = generateCacheControl({
   public: true,
@@ -168,6 +169,37 @@ export class MainService extends Service {
     return existingKeys;
   }
 
+  async #copyMajorAliasFiles(
+    ctx: Context,
+    files: ReadonlyArray<{ source: string; destination: string }>,
+  ): Promise<void> {
+    const pending = files.values();
+    let failed = false;
+
+    const workers = Array.from(
+      { length: Math.min(maxConcurrentAliasCopies, files.length) },
+      async () => {
+        try {
+          for (const { source, destination } of pending) {
+            if (failed) return;
+            ctx.signal.throwIfAborted();
+            await this.repositories.s3.copy(await this.#s3Context(ctx), source, destination, {
+              CacheControl: entryCacheControl,
+            });
+          }
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
+      },
+    );
+
+    // Wait for outstanding copies before propagating a failure or deleting old keys.
+    const results = await Promise.allSettled(workers);
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure) throw failure.reason;
+  }
+
   async #copyToMajorTag(
     ctx: Context,
     version: PackageVersion,
@@ -208,11 +240,9 @@ export class MainService extends Service {
       manifest.keep(destination, fingerprint);
     }
 
-    if (toCopy.length > 0) await manifest.beforeMutation();
-    for (const { source, destination } of toCopy) {
-      await this.repositories.s3.copy(await this.#s3Context(ctx), source, destination, {
-        CacheControl: entryCacheControl,
-      });
+    if (toCopy.length > 0) {
+      await manifest.beforeMutation();
+      await this.#copyMajorAliasFiles(ctx, toCopy);
     }
     if (partial) return;
 
