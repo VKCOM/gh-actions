@@ -63,7 +63,7 @@ export async function getRelease({
     const { data: createdRelease } = await octokit.rest.repos.createRelease({
       owner,
       repo,
-      tag_name: releaseName,
+      tag_name: '',
       name: releaseName,
       body: '',
       draft: true,
