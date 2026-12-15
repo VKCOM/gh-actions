@@ -50,9 +50,7 @@ async function main() {
   console.log('start');
   await measure(ctx, 'deploy', async () => {
     const config = await loadConfig('esm-s3-deployer.json');
-    const repositories: Repositories = await libRepository(ctx, config, {
-      publicationManifest: true,
-    });
+    const repositories: Repositories = await libRepository(ctx, config);
     await new MainService(repositories).run(ctx, (packages, error) => {
       const message = `Skipped ESM publication for ${packages.join(', ')} due to a build error.`;
       if (process.env.GITHUB_ACTIONS === 'true') console.log(`::warning::${message}`);

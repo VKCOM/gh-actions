@@ -901,13 +901,15 @@ test('reconciles the S3 publication manifest across deploys and interrupted writ
   let storedManifest: string | undefined;
   let failAlias = false;
 
-  async function deploy(value: number, contentType = 'text/javascript') {
+  async function deploy(value: number, contentType = 'text/javascript', skipEntry = false) {
     const { repositories } = await fixture(
       ctx,
       {
         app: {
+          packageJson: { exports: { '.': './index.js', './good': './good.js' } },
           files: {
-            'index.js': 'export const entry = 1;',
+            'index.js': skipEntry ? 'export const entry = `' : 'export const entry = 1;',
+            'good.js': 'export const good = 2;',
             'raw.js': `export const raw = ${value};`,
             'asset.txt': 'versioned asset',
           },
@@ -916,6 +918,7 @@ test('reconciles the S3 publication manifest across deploys and interrupted writ
       ['app'],
     );
 
+    const warnings = t.mock.fn<(targets: readonly string[], error: unknown) => void>();
     await new MainService({
       ...repositories,
       mime: {
@@ -953,7 +956,11 @@ test('reconciles the S3 publication manifest across deploys and interrupted writ
           writes.push(body);
         },
       },
-    }).run(ctx);
+    }).run(ctx, warnings);
+    assert.deepEqual(
+      warnings.mock.calls.map(({ arguments: [targets] }) => targets),
+      skipEntry ? [['app@1.0.0/index.js']] : [],
+    );
   }
 
   await deploy(1);
@@ -1004,6 +1011,16 @@ test('reconciles the S3 publication manifest across deploys and interrupted writ
   copies.length = 0;
   writes.length = 0;
   await deploy(1, 'text/javascript; charset=utf-8');
+  assert.deepEqual([uploads, copies, writes], [[], [], []]);
+
+  const previousAlias = objects.get('app@1/index.js');
+  assert.ok(previousAlias);
+  await deploy(1, 'text/javascript; charset=utf-8', true);
+  assert.equal(objects.get('app@1/index.js'), previousAlias);
+  assert.deepEqual([uploads, copies], [[], []]);
+
+  writes.length = 0;
+  await deploy(1, 'text/javascript; charset=utf-8', true);
   assert.deepEqual([uploads, copies, writes], [[], [], []]);
 });
 

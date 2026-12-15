@@ -168,27 +168,6 @@ export class MainService extends Service {
     return existingKeys;
   }
 
-  async #copyS3Prefix(
-    ctx: Context,
-    srcPrefix: string,
-    distPrefix: string,
-    options: { CacheControl?: string },
-    skippedEntries: ReadonlySet<string>,
-    objects: readonly string[],
-  ): Promise<string[]> {
-    const copied: string[] = [];
-
-    for (const key of objects) {
-      if (skippedEntries.has(key)) continue;
-      const destKey = key.replace(srcPrefix, distPrefix);
-
-      await this.repositories.s3.copy(await this.#s3Context(ctx), key, destKey, options);
-      copied.push(destKey);
-    }
-
-    return copied;
-  }
-
   async #copyToMajorTag(
     ctx: Context,
     version: PackageVersion,
@@ -206,10 +185,12 @@ export class MainService extends Service {
     );
     const existing = new Set(listBefore);
     const sources = await this.repositories.s3.list(await this.#s3Context(ctx), sourcePrefix);
-    const unchanged: string[] = [];
-    const toCopy: string[] = [];
+    const retained: string[] = [];
+    const toCopy: Array<{ source: string; destination: string }> = [];
 
     for (const source of sources) {
+      if (skippedEntries.has(source)) continue;
+
       const destination = source.replace(sourcePrefix, majorTagKeyPrefix);
       const sourceFingerprint = manifest.get(source);
       const fingerprint =
@@ -218,28 +199,24 @@ export class MainService extends Service {
 
       // Restoring an asset can change its bytes without changing its key-based fingerprint.
       if (
-        !uploadedAssets.has(source) &&
-        manifest.matches(destination, fingerprint, existing.has(destination))
+        uploadedAssets.has(source) ||
+        !manifest.matches(destination, fingerprint, existing.has(destination))
       ) {
-        unchanged.push(destination);
-      } else {
-        toCopy.push(source);
+        toCopy.push({ source, destination });
       }
+      retained.push(destination);
       manifest.keep(destination, fingerprint);
     }
 
     if (toCopy.length > 0) await manifest.beforeMutation();
-    const copied = await this.#copyS3Prefix(
-      ctx,
-      sourcePrefix,
-      majorTagKeyPrefix,
-      { CacheControl: entryCacheControl },
-      skippedEntries,
-      toCopy,
-    );
+    for (const { source, destination } of toCopy) {
+      await this.repositories.s3.copy(await this.#s3Context(ctx), source, destination, {
+        CacheControl: entryCacheControl,
+      });
+    }
     if (partial) return;
 
-    const diff = difference(listBefore, [...unchanged, ...copied]);
+    const diff = difference(listBefore, retained);
     if (diff.length === 0) return;
 
     await manifest.beforeMutation();
