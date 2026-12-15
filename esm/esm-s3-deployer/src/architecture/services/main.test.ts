@@ -969,6 +969,18 @@ test('reconciles the S3 publication manifest across deploys and interrupted writ
   await deploy(1);
   assert.deepEqual([uploads, copies, writes], [[], [], []]);
 
+  objects.delete(originalAsset);
+  await deploy(1);
+  assert.deepEqual(uploads, [originalAsset]);
+  assert.deepEqual(copies, ['app@1/asset.txt']);
+  assert.equal(objects.get('app@1/asset.txt')?.body, 'versioned asset');
+
+  uploads.length = 0;
+  copies.length = 0;
+  writes.length = 0;
+  await deploy(1);
+  assert.deepEqual([uploads, copies, writes], [[], [], []]);
+
   objects.delete('app@1/asset.txt');
   objects.set('app@1/obsolete.txt', { body: '', contentType: 'text/plain' });
   await deploy(1, 'text/javascript; charset=utf-8');

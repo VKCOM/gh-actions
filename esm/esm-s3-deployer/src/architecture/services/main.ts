@@ -101,6 +101,7 @@ export class MainService extends Service {
     ctx: Context,
     prepared: PreparedPackage,
     generated: ReadonlyMap<string, unknown>,
+    uploadedAssets: Set<string>,
     skippedEntries: ReadonlySet<string>,
     manifest: PublicationManifest,
   ) {
@@ -158,6 +159,7 @@ export class MainService extends Service {
               undefined,
               contentType,
             );
+            if (manifest.enabled && !isJavaScript) uploadedAssets.add(key);
           }
           manifest.keep(key, fingerprint);
         }),
@@ -191,6 +193,7 @@ export class MainService extends Service {
     ctx: Context,
     version: PackageVersion,
     skippedEntries: ReadonlySet<string>,
+    uploadedAssets: ReadonlySet<string>,
     manifest: PublicationManifest,
   ) {
     const majorTagKeyPrefix = `${version.name}@${version.majorTag}/`;
@@ -213,7 +216,11 @@ export class MainService extends Service {
         sourceFingerprint &&
         publicationHash('alias', sourceFingerprint, entryCacheControl).digest('hex');
 
-      if (manifest.matches(destination, fingerprint, existing.has(destination))) {
+      // Restoring an asset can change its bytes without changing its key-based fingerprint.
+      if (
+        !uploadedAssets.has(source) &&
+        manifest.matches(destination, fingerprint, existing.has(destination))
+      ) {
         unchanged.push(destination);
       } else {
         toCopy.push(source);
@@ -490,6 +497,7 @@ export class MainService extends Service {
       }
     });
 
+    const uploadedAssets = new Set<string>();
     const existingEntries = new Set<string>();
     for (const prepared of graph.keys()) {
       using logger = loggerTask(packageKey(prepared.version));
@@ -497,7 +505,15 @@ export class MainService extends Service {
       const existing = await measure(
         ctx,
         'package.uploadFiles',
-        () => this.#uploadPackageFiles(ctx, prepared, snapshot.files, skippedEntries, manifest),
+        () =>
+          this.#uploadPackageFiles(
+            ctx,
+            prepared,
+            snapshot.files,
+            uploadedAssets,
+            skippedEntries,
+            manifest,
+          ),
         packageKey(prepared.version),
       );
       for (const key of existing ?? []) {
@@ -529,7 +545,7 @@ export class MainService extends Service {
         );
       }
     });
-    return skippedEntries;
+    return { skippedEntries, uploadedAssets };
   }
 
   async run(ctx: Context, onBuildWarning?: BuildWarning) {
@@ -573,7 +589,7 @@ export class MainService extends Service {
           ),
       },
     );
-    const skippedEntries = await this.#publishPackages(
+    const { skippedEntries, uploadedAssets } = await this.#publishPackages(
       ctx,
       publishable,
       skippedPackages,
@@ -605,7 +621,7 @@ export class MainService extends Service {
       await measure(
         ctx,
         'alias.update',
-        () => this.#copyToMajorTag(ctx, version, skippedEntries, manifest),
+        () => this.#copyToMajorTag(ctx, version, skippedEntries, uploadedAssets, manifest),
         alias,
       );
     }
