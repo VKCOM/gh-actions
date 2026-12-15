@@ -15,6 +15,7 @@ import { type PackageVersion, type PackageVersionDependency, RegistryService } f
 import { Service } from './service.ts';
 
 const maxConcurrentUploadFiles = 4;
+const maxConcurrentAliasCopies = 8;
 const maxDeleteFiles = 1000;
 const immutableCacheControl = generateCacheControl({
   public: true,
@@ -152,14 +153,33 @@ export class MainService extends Service {
   ): Promise<string[]> {
     const objects = await this.repositories.s3.list(await this.#s3Context(ctx), srcPrefix);
     const copied: string[] = [];
+    const keys = objects.values();
+    let failed = false;
 
-    for (const key of objects) {
-      if (skippedEntries.has(key)) continue;
-      const destKey = key.replace(srcPrefix, distPrefix);
+    const workers = Array.from(
+      { length: Math.min(maxConcurrentAliasCopies, objects.length) },
+      async () => {
+        try {
+          for (const key of keys) {
+            if (failed) return;
+            ctx.signal.throwIfAborted();
+            if (skippedEntries.has(key)) continue;
+            const destKey = key.replace(srcPrefix, distPrefix);
 
-      await this.repositories.s3.copy(await this.#s3Context(ctx), key, destKey, options);
-      copied.push(destKey);
-    }
+            await this.repositories.s3.copy(await this.#s3Context(ctx), key, destKey, options);
+            copied.push(destKey);
+          }
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
+      },
+    );
+
+    // Wait for outstanding copies before propagating a failure or deleting old keys.
+    const results = await Promise.allSettled(workers);
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure) throw failure.reason;
 
     return copied;
   }
