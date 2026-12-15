@@ -24,7 +24,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
-    "@swc/core": "^1.16.22",
+    "@swc/core": "^1.16.30",
     "@types/node": "^26.6.11",
     "concurrently": "^10.0.7",
     "esbuild": "^0.28.2",
