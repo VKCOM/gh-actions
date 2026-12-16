@@ -23,7 +23,7 @@ type PartialPullRequestData = Partial<Omit<PullRequestData, 'head'>> & {
 
 type PartialIssueData = Partial<IssueData>;
 
-const setupData = () => {
+const setupData = (tagName = '') => {
   const getPullRequest = mock.fn();
   const getReleaseRequest = mock.fn();
   const createReleaseRequest = mock.fn();
@@ -70,7 +70,7 @@ const setupData = () => {
         listReleases: (async (options) => {
           getReleaseRequest(options);
           return {
-            data: [releaseData],
+            data: releaseData ? [releaseData] : [],
           };
         }) as Octokit['rest']['repos']['listReleases'],
         getLatestRelease: (async () => {
@@ -86,6 +86,7 @@ const setupData = () => {
             id: 123456,
             body: '',
             draft: true,
+            tag_name: options?.tag_name,
           };
           return { data: releaseData };
         }) as Octokit['rest']['repos']['createRelease'],
@@ -141,7 +142,7 @@ const setupData = () => {
         releaseData = data;
         return;
       } else {
-        releaseData = {};
+        releaseData = { tag_name: tagName };
       }
       if (data.draft !== undefined) {
         releaseData.draft = data.draft;
@@ -160,8 +161,41 @@ const setupData = () => {
 };
 
 describe('run updateReleaseNotes', () => {
-  it('add notes to existed sections', async () => {
+  it('creates a draft without a tag and leaves it unset when adding notes', async () => {
     const mockedData = setupData();
+    mockedData.lastReleaseName = 'v6.5.1';
+    mockedData.pullRequestData = {
+      user: { login: 'eldar' },
+      milestone: { title: 'v6.6.0' },
+    };
+
+    await updateReleaseNotes({
+      octokit: mockedData.octokit,
+      owner: 'owner',
+      repo: 'repo',
+      prNumber: 1234,
+    });
+
+    assert.deepStrictEqual(mockedData.createReleaseRequest.mock.calls[0].arguments[0], {
+      owner: 'owner',
+      repo: 'repo',
+      tag_name: '',
+      name: 'v6.6.0',
+      body: '',
+      draft: true,
+      prerelease: false,
+    });
+    assert.deepStrictEqual(mockedData.updateReleaseRequest.mock.calls[0].arguments[0], {
+      owner: 'owner',
+      repo: 'repo',
+      release_id: 123456,
+      tag_name: '',
+      body: '\r\n## Нужно описать\r\n#1234',
+    });
+  });
+
+  it('add notes to existed sections', async () => {
+    const mockedData = setupData('v6.6.0');
 
     mockedData.releaseData = {
       draft: true,
@@ -239,6 +273,7 @@ describe('run updateReleaseNotes', () => {
       owner: 'owner',
       repo: 'repo',
       release_id: 123,
+      tag_name: 'v6.6.0',
       body: `
 ## Новые компоненты\r
 - Новый компонент с название COMPONENT\r
@@ -341,6 +376,7 @@ describe('run updateReleaseNotes', () => {
       owner: 'owner',
       repo: 'repo',
       release_id: 123,
+      tag_name: '',
       body: `
 ## Новые компоненты\r
 - Новый компонент с название COMPONENT\r
@@ -420,6 +456,7 @@ describe('run updateReleaseNotes', () => {
       owner: 'owner',
       repo: 'repo',
       release_id: 123,
+      tag_name: '',
       body: `
 ## Новые компоненты
 - Новый компонент с название COMPONENT
@@ -541,6 +578,7 @@ describe('run updateReleaseNotes', () => {
       owner: 'owner',
       repo: 'repo',
       release_id: 123,
+      tag_name: '',
       body: `
 ## Новые компоненты
 - Новый компонент с название COMPONENT
@@ -645,6 +683,7 @@ describe('run updateReleaseNotes', () => {
       owner: 'owner',
       repo: 'repo',
       release_id: 123,
+      tag_name: '',
       body: `
 ## Новые компоненты\r
 - Новый компонент с название COMPONENT\r
@@ -768,6 +807,7 @@ describe('run updateReleaseNotes', () => {
       owner: 'owner',
       repo: 'repo',
       release_id: 123,
+      tag_name: '',
       body: `
 ## Новые компоненты
 - Новый компонент с название COMPONENT
@@ -904,6 +944,7 @@ describe('run updateReleaseNotes', () => {
       owner: 'owner',
       repo: 'repo',
       release_id: 123,
+      tag_name: '',
       body: `
 ## Новые компоненты\r
 - Новый компонент с название COMPONENT\r

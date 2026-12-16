@@ -50,6 +50,8 @@ export const updateReleaseByName = async ({
     owner,
     repo,
     release_id: release.id,
+    // GitHub fills in an untagged-* placeholder when tag_name is omitted.
+    tag_name: release.tag_name,
     body: releaseUpdater.getBody(),
   });
 };
