@@ -1,14 +1,20 @@
 import { createHash } from 'node:crypto';
 import type { Readable } from 'node:stream';
-import { S3 as S3Client } from '@aws-sdk/client-s3';
+import { NoSuchKey, S3 as S3Client } from '@aws-sdk/client-s3';
 import { NodeHttpHandler } from '@smithy/node-http-handler';
 import type { HttpRequest } from '@smithy/protocol-http';
 import { isNotUndefined } from '../../lib/isNotUndefined.ts';
 import { measure } from '../../lib/timings.ts';
 import type { Context } from '../entities/context.ts';
-import type { S3Options, S3Repository } from '../entities/repositories.ts';
+import type {
+  PublicationManifestRepository,
+  S3Options,
+  S3Repository,
+} from '../entities/repositories.ts';
 
-export class S3 implements S3Repository {
+const publicationManifestKey = '__esm-deployer/publication-manifest.json';
+
+export class S3 implements S3Repository, PublicationManifestRepository {
   readonly #s3: S3Client;
   readonly #bucket: string;
 
@@ -40,6 +46,32 @@ export class S3 implements S3Repository {
       { name: 'deleteObjectsContentMd5', step: 'finalizeRequest' },
     );
     this.#bucket = bucket;
+  }
+
+  async readPublicationManifest(ctx: Context): Promise<string | undefined> {
+    try {
+      const { Body } = await this.#s3.getObject(
+        { Bucket: this.#bucket, Key: publicationManifestKey },
+        { abortSignal: ctx.signal },
+      );
+      return await Body?.transformToString();
+    } catch (error) {
+      if (error instanceof NoSuchKey) return undefined;
+      throw error;
+    }
+  }
+
+  async writePublicationManifest(ctx: Context, body: string): Promise<void> {
+    await this.#s3.putObject(
+      {
+        Bucket: this.#bucket,
+        Key: publicationManifestKey,
+        Body: body,
+        ContentType: 'application/json',
+        CacheControl: 'no-store',
+      },
+      { abortSignal: ctx.signal },
+    );
   }
 
   async upload(

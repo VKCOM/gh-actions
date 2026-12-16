@@ -36,12 +36,14 @@ export async function halfProductionRepository(ctx: Context) {
 export async function libRepository(_ctx: Context, cfg: ConfigurationPartial) {
   const parsed = Configuration.parse(cfg);
   const configuration = new ConfigurationCache(new ConfigurationFromObject(parsed));
+  const s3 = new S3(parsed.s3.bucket, parsed.s3.profile);
 
   return {
     npm: new NpmCache(new Npm(parsed.registry.server)),
     fs: new FS(),
     unpack: new Unpack(),
-    s3: new S3(parsed.s3.bucket, parsed.s3.profile),
+    s3,
+    publicationManifest: s3,
     package: new Package(),
     build: new Build(),
     configuration: configuration,

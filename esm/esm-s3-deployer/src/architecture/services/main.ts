@@ -1,12 +1,13 @@
 import * as path from 'node:path';
 import * as pathPosix from 'node:path/posix';
-import { Readable } from 'node:stream';
+import { addAbortSignal, Readable } from 'node:stream';
 import { buildSnapshot } from '../../lib/buildSnapshot.ts';
 import { generateCacheControl } from '../../lib/cache.ts';
 import { chunk } from '../../lib/chunk.ts';
 import { dependencyGroups } from '../../lib/dependencyGroups.ts';
 import { difference } from '../../lib/difference.ts';
 import { secondsInYear } from '../../lib/duration.ts';
+import { PublicationManifest, publicationHash } from '../../lib/publicationManifest.ts';
 import { measure } from '../../lib/timings.ts';
 import { type Context, contextWithTimeout } from '../entities/context.ts';
 import type { PackageJson } from '../entities/package.ts';
@@ -86,12 +87,13 @@ export class MainService extends Service {
     stream: Readable,
     cacheControl: string,
     contentLength?: number,
+    contentType?: string,
   ) {
     return await this.repositories.s3.upload(
       await this.#s3Context(ctx),
       stream,
       key,
-      await this.repositories.mime.get(ctx, key),
+      contentType ?? (await this.repositories.mime.get(ctx, key)),
       { CacheControl: cacheControl, ContentLength: contentLength },
     );
   }
@@ -100,7 +102,9 @@ export class MainService extends Service {
     ctx: Context,
     prepared: PreparedPackage,
     generated: ReadonlyMap<string, unknown>,
+    uploadedAssets: Set<string>,
     skippedEntries: ReadonlySet<string>,
+    manifest: PublicationManifest,
   ) {
     const prefix = packageKey(prepared.version);
     const listContext = await this.#s3Context(ctx);
@@ -112,62 +116,76 @@ export class MainService extends Service {
       console.warn(`[${prefix}]: could not list package files, continuing with uploads`, error);
     }
 
-    const files = (await this.repositories.package.fileList(ctx, prepared.packagePath)).flatMap(
-      (file) => {
-        const key = pathPosix.join(prefix, file);
-        const isJavaScript = /\.m?js$/.test(file);
-
-        // JavaScript at the same key can alternate between a raw file and a generated entry.
-        if (
-          skippedEntries.has(key) ||
-          generated.has(key) ||
-          (!isJavaScript && existingKeys?.has(key))
-        )
-          return [];
-
-        const cacheControl = isJavaScript ? entryCacheControl : immutableCacheControl;
-        return [{ file, key, cacheControl }];
-      },
-    );
-
+    const files = await this.repositories.package.fileList(ctx, prepared.packagePath);
     for (const fileChunk of chunk(files, maxConcurrentUploadFiles)) {
       await Promise.all(
-        fileChunk.map(({ file, key, cacheControl }) =>
-          this.#uploadFile(
-            ctx,
-            key,
-            this.repositories.fs.createReadStream(path.join(prepared.packagePath, file)),
-            cacheControl,
-          ),
-        ),
+        fileChunk.map(async (file) => {
+          const key = pathPosix.join(prefix, file);
+          if (skippedEntries.has(key) || generated.has(key)) return;
+
+          const isJavaScript = /\.m?js$/.test(file);
+          const exists = existingKeys?.has(key) ?? false;
+          // Versioned non-JS assets are immutable. Their versioned S3 key identifies the source.
+          let fingerprint =
+            manifest.enabled && !isJavaScript
+              ? publicationHash('immutable-asset', key).digest('hex')
+              : undefined;
+          if (!isJavaScript && exists) {
+            manifest.keep(key, fingerprint);
+            return;
+          }
+
+          const filePath = path.join(prepared.packagePath, file);
+          const cacheControl = isJavaScript ? entryCacheControl : immutableCacheControl;
+          const contentType = await this.repositories.mime.get(ctx, key);
+
+          if (manifest.enabled && isJavaScript) {
+            // A JS key may switch between the original file and a generated entry.
+            const hash = publicationHash('file', contentType, cacheControl);
+            const stream = addAbortSignal(
+              ctx.signal,
+              this.repositories.fs.createReadStream(filePath),
+            );
+            for await (const data of stream) hash.update(data);
+            fingerprint = hash.digest('hex');
+          }
+
+          if (!manifest.matches(key, fingerprint, exists)) {
+            await manifest.beforeMutation();
+            await this.#uploadFile(
+              ctx,
+              key,
+              this.repositories.fs.createReadStream(filePath),
+              cacheControl,
+              undefined,
+              contentType,
+            );
+            if (manifest.enabled && !isJavaScript) uploadedAssets.add(key);
+          }
+          manifest.keep(key, fingerprint);
+        }),
       );
     }
+    return existingKeys;
   }
 
-  async #copyS3Prefix(
+  async #copyMajorAliasFiles(
     ctx: Context,
-    srcPrefix: string,
-    distPrefix: string,
-    options: { CacheControl?: string },
-    skippedEntries: ReadonlySet<string>,
-  ): Promise<string[]> {
-    const objects = await this.repositories.s3.list(await this.#s3Context(ctx), srcPrefix);
-    const copied: string[] = [];
-    const keys = objects.values();
+    files: ReadonlyArray<{ source: string; destination: string }>,
+  ): Promise<void> {
+    const pending = files.values();
     let failed = false;
 
     const workers = Array.from(
-      { length: Math.min(maxConcurrentAliasCopies, objects.length) },
+      { length: Math.min(maxConcurrentAliasCopies, files.length) },
       async () => {
         try {
-          for (const key of keys) {
+          for (const { source, destination } of pending) {
             if (failed) return;
             ctx.signal.throwIfAborted();
-            if (skippedEntries.has(key)) continue;
-            const destKey = key.replace(srcPrefix, distPrefix);
-
-            await this.repositories.s3.copy(await this.#s3Context(ctx), key, destKey, options);
-            copied.push(destKey);
+            await this.repositories.s3.copy(await this.#s3Context(ctx), source, destination, {
+              CacheControl: entryCacheControl,
+            });
           }
         } catch (error) {
           failed = true;
@@ -180,14 +198,14 @@ export class MainService extends Service {
     const results = await Promise.allSettled(workers);
     const failure = results.find((result) => result.status === 'rejected');
     if (failure) throw failure.reason;
-
-    return copied;
   }
 
   async #copyToMajorTag(
     ctx: Context,
     version: PackageVersion,
     skippedEntries: ReadonlySet<string>,
+    uploadedAssets: ReadonlySet<string>,
+    manifest: PublicationManifest,
   ) {
     const majorTagKeyPrefix = `${version.name}@${version.majorTag}/`;
     const sourcePrefix = `${packageKey(version)}/`;
@@ -197,19 +215,41 @@ export class MainService extends Service {
       await this.#s3Context(ctx),
       majorTagKeyPrefix,
     );
+    const existing = new Set(listBefore);
+    const sources = await this.repositories.s3.list(await this.#s3Context(ctx), sourcePrefix);
+    const retained: string[] = [];
+    const toCopy: Array<{ source: string; destination: string }> = [];
 
-    const copied = await this.#copyS3Prefix(
-      ctx,
-      sourcePrefix,
-      majorTagKeyPrefix,
-      { CacheControl: entryCacheControl },
-      skippedEntries,
-    );
+    for (const source of sources) {
+      if (skippedEntries.has(source)) continue;
+
+      const destination = source.replace(sourcePrefix, majorTagKeyPrefix);
+      const sourceFingerprint = manifest.get(source);
+      const fingerprint =
+        sourceFingerprint &&
+        publicationHash('alias', sourceFingerprint, entryCacheControl).digest('hex');
+
+      // Restoring an asset can change its bytes without changing its key-based fingerprint.
+      if (
+        uploadedAssets.has(source) ||
+        !manifest.matches(destination, fingerprint, existing.has(destination))
+      ) {
+        toCopy.push({ source, destination });
+      }
+      retained.push(destination);
+      manifest.keep(destination, fingerprint);
+    }
+
+    if (toCopy.length > 0) {
+      await manifest.beforeMutation();
+      await this.#copyMajorAliasFiles(ctx, toCopy);
+    }
     if (partial) return;
 
-    const diff = difference(listBefore, copied);
+    const diff = difference(listBefore, retained);
     if (diff.length === 0) return;
 
+    await manifest.beforeMutation();
     for (const keys of chunk(diff, maxDeleteFiles)) {
       await this.repositories.s3.delete(await this.#s3Context(ctx), ...keys);
     }
@@ -395,6 +435,7 @@ export class MainService extends Service {
     ctx: Context,
     graph: ReadonlyMap<PreparedPackage, ReadonlySet<PreparedPackage>>,
     skippedPackages: ReadonlySet<string>,
+    manifest: PublicationManifest,
     onBuildWarning?: BuildWarning,
   ) {
     const files = new Map<string, Buffer>();
@@ -463,27 +504,55 @@ export class MainService extends Service {
       }
     });
 
+    const uploadedAssets = new Set<string>();
+    const existingEntries = new Set<string>();
     for (const prepared of graph.keys()) {
       using logger = loggerTask(packageKey(prepared.version));
       logger.log('upload package files');
-      await measure(
+      const existing = await measure(
         ctx,
         'package.uploadFiles',
-        () => this.#uploadPackageFiles(ctx, prepared, snapshot.files, skippedEntries),
+        () =>
+          this.#uploadPackageFiles(
+            ctx,
+            prepared,
+            snapshot.files,
+            uploadedAssets,
+            skippedEntries,
+            manifest,
+          ),
         packageKey(prepared.version),
       );
+      for (const key of existing ?? []) {
+        if (snapshot.files.has(key)) existingEntries.add(key);
+      }
     }
 
     await measure(ctx, 'entries.upload', async () => {
       for (const fileChunk of chunk([...snapshot.files], maxConcurrentUploadFiles)) {
         await Promise.all(
-          fileChunk.map(([key, { entry }]) =>
-            this.#uploadFile(ctx, key, Readable.from([entry]), entryCacheControl, entry.length),
-          ),
+          fileChunk.map(async ([key, { entry }]) => {
+            const contentType = await this.repositories.mime.get(ctx, key);
+            const fingerprint = manifest.enabled
+              ? publicationHash('file', contentType, entryCacheControl).update(entry).digest('hex')
+              : undefined;
+            if (!manifest.matches(key, fingerprint, existingEntries.has(key))) {
+              await manifest.beforeMutation();
+              await this.#uploadFile(
+                ctx,
+                key,
+                Readable.from([entry]),
+                entryCacheControl,
+                entry.length,
+                contentType,
+              );
+            }
+            manifest.keep(key, fingerprint);
+          }),
         );
       }
     });
-    return skippedEntries;
+    return { skippedEntries, uploadedAssets };
   }
 
   async run(ctx: Context, onBuildWarning?: BuildWarning) {
@@ -514,10 +583,24 @@ export class MainService extends Service {
 
     const publishable = new Map([...graph].filter(([prepared]) => !skipped.has(prepared)));
     const skippedPackages = new Set([...skipped].map(({ version }) => packageKey(version)));
-    const skippedEntries = await this.#publishPackages(
+    const storage = this.repositories.publicationManifest;
+    const manifest = await PublicationManifest.load(
+      storage && {
+        read: () =>
+          measure(ctx, 'manifest.read', async () =>
+            storage.readPublicationManifest(await this.#s3Context(ctx)),
+          ),
+        write: (body) =>
+          measure(ctx, 'manifest.write', async () =>
+            storage.writePublicationManifest(await this.#s3Context(ctx), body),
+          ),
+      },
+    );
+    const { skippedEntries, uploadedAssets } = await this.#publishPackages(
       ctx,
       publishable,
       skippedPackages,
+      manifest,
       onBuildWarning,
     );
 
@@ -545,9 +628,10 @@ export class MainService extends Service {
       await measure(
         ctx,
         'alias.update',
-        () => this.#copyToMajorTag(ctx, version, skippedEntries),
+        () => this.#copyToMajorTag(ctx, version, skippedEntries, uploadedAssets, manifest),
         alias,
       );
     }
+    await manifest.commit();
   }
 }
