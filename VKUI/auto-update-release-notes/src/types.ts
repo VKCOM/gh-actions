@@ -1,10 +1,5 @@
 export type SectionType =
-  | 'breaking-change'
-  | 'improvement'
-  | 'fix'
-  | 'documentation'
-  | 'new-component'
-  | 'dependency';
+  'breaking-change' | 'improvement' | 'fix' | 'documentation' | 'new-component' | 'dependency';
 
 type ComponentChangeData = {
   type: 'component';
