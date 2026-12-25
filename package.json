@@ -23,7 +23,7 @@
     "pre-commit": "lint-staged"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.10",
+    "@biomejs/biome": "^2.6.11",
     "@swc/core": "^1.16.31",
     "@types/node": "^26.6.12",
     "concurrently": "^10.1.0",
