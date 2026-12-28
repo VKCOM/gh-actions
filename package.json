@@ -29,7 +29,7 @@
     "concurrently": "^10.1.0",
     "esbuild": "^0.28.2",
     "husky": "^9.1.7",
-    "lint-staged": "^17.6.3",
+    "lint-staged": "^17.7.1",
     "shx": "^0.4.0",
     "ts-node": "^10.9.2",
     "typescript": "^7.1.2"
